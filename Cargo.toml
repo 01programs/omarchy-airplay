@@ -44,7 +44,7 @@ hex = "0.4.3"
 wayland-client = "0.31.15"
 wayland-protocols = { version = "0.32.13", default-features = false, features = ["client", "staging"] }
 # hardware video encode: libavcodec/libavfilter/libswscale bindings (system ffmpeg 9)
-ffmpeg-next = { version = "9.0.0", default-features = false, features = ["codec", "format", "filter", "software-scaling"] }
+ffmpeg-next = { version = "9.1.0", default-features = false, features = ["codec", "format", "filter", "software-scaling"] }
 # system-audio capture (audiocapture.rs): native PipeWire stream + lock-free RT ring
 pipewire = "0.10"
 libspa-sys = "0.10"
