@@ -366,7 +366,20 @@ impl<S: Read + Write> RtspConnection<S> {
                 )));
             }
             self.sock.set_read_timeout(Some(left.max(Duration::from_millis(1))))?;
-            self.fill()?;
+            // Every underlying read, including each one inside a HAP frame,
+            // waits only for what is left (HANCORE, #14724, second review).
+            let arm = |s: &S| -> Result<(), RtspError> {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(RtspError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "reply not finished in time",
+                    )));
+                }
+                s.set_read_timeout(Some(left))?;
+                Ok(())
+            };
+            self.fill(Some(&arm))?;
         }
     }
 
@@ -391,7 +404,7 @@ impl<S: Read + Write> RtspConnection<S> {
             if let Some(msg) = self.take_message()? {
                 return Ok(msg);
             }
-            self.fill()?;
+            self.fill(None)?;
         }
     }
 
@@ -412,10 +425,15 @@ impl<S: Read + Write> RtspConnection<S> {
     }
 
     /// One fill step: plaintext recv, or a single HAP frame when encrypted.
-    /// Mirrors probe RtspConnection._fill (probe.py 222-231).
-    fn fill(&mut self) -> Result<(), RtspError> {
+    /// Mirrors probe RtspConnection._fill (probe.py 222-231). `arm`, when
+    /// given, runs before every underlying read: it refuses once the request's
+    /// deadline has passed and otherwise bounds the read by the time left.
+    fn fill(&mut self, arm: Option<&dyn Fn(&S) -> Result<(), RtspError>>) -> Result<(), RtspError> {
         match self.cipher.as_mut() {
             None => {
+                if let Some(arm) = arm {
+                    arm(&self.sock)?;
+                }
                 let mut chunk = [0u8; 65536];
                 let n = self.sock.read(&mut chunk)?;
                 if n == 0 {
@@ -429,7 +447,7 @@ impl<S: Read + Write> RtspConnection<S> {
                 // frame is still whole on the wire); once any byte of it has
                 // been consumed, or open() fails, the stream is out of step.
                 let mut started = false;
-                let aad = match read_exact_track(&mut self.sock, 2, &mut started) {
+                let aad = match read_exact_track(&mut self.sock, 2, &mut started, arm) {
                     Ok(a) => a,
                     Err(e) => {
                         if started {
@@ -439,7 +457,7 @@ impl<S: Read + Write> RtspConnection<S> {
                     }
                 };
                 let size = u16::from_le_bytes([aad[0], aad[1]]) as usize;
-                let sealed = match read_exact_alloc(&mut self.sock, size + HAP_TAG_LEN) {
+                let sealed = match read_exact_alloc(&mut self.sock, size + HAP_TAG_LEN, arm) {
                     Ok(s) => s,
                     Err(e) => {
                         self.poison(format!("read failed part-way through a HAP frame: {e}"));
@@ -465,16 +483,29 @@ const HAP_TAG_LEN: usize = 16;
 
 /// Read exactly `n` bytes, looping until gathered; errors on early close
 /// (probe RtspConnection._recv_exact, probe.py 213-220).
-fn read_exact_alloc<R: Read>(sock: &mut R, n: usize) -> Result<Vec<u8>, RtspError> {
+/// `arm`, when given, runs before every read (see `fill`).
+fn read_exact_alloc<R: Read>(
+    sock: &mut R,
+    n: usize,
+    arm: Option<&dyn Fn(&R) -> Result<(), RtspError>>,
+) -> Result<Vec<u8>, RtspError> {
     let mut started = false;
-    read_exact_track(sock, n, &mut started)
+    read_exact_track(sock, n, &mut started, arm)
 }
 
 /// [`read_exact_alloc`] that sets `started` once any byte has been read.
-fn read_exact_track<R: Read>(sock: &mut R, n: usize, started: &mut bool) -> Result<Vec<u8>, RtspError> {
+fn read_exact_track<R: Read>(
+    sock: &mut R,
+    n: usize,
+    started: &mut bool,
+    arm: Option<&dyn Fn(&R) -> Result<(), RtspError>>,
+) -> Result<Vec<u8>, RtspError> {
     let mut data = vec![0u8; n];
     let mut filled = 0;
     while filled < n {
+        if let Some(arm) = arm {
+            arm(sock)?;
+        }
         let got = sock.read(&mut data[filled..])?;
         if got == 0 {
             return Err(RtspError::ConnectionClosed);
@@ -766,6 +797,91 @@ mod bounded_tests {
         }
         assert!(started.elapsed() < Duration::from_millis(900), "took {:?}", started.elapsed());
         assert!(c.poisoned().is_some(), "cut off part-way through a reply: out of step");
+    }
+
+    /// Hands out `data` `chunk` bytes per read, waiting `pause` before each,
+    /// then blocks (as a socket would) by sleeping past any test deadline.
+    struct Trickle {
+        data: Vec<u8>,
+        at: usize,
+        chunk: usize,
+        pause: Duration,
+        timeouts: std::cell::RefCell<Vec<Option<Duration>>>,
+    }
+
+    impl Read for Trickle {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            std::thread::sleep(self.pause);
+            let n = self.chunk.min(out.len()).min(self.data.len() - self.at);
+            if n == 0 {
+                return Err(std::io::Error::new(ErrorKind::WouldBlock, "nothing more"));
+            }
+            out[..n].copy_from_slice(&self.data[self.at..self.at + n]);
+            self.at += n;
+            Ok(n)
+        }
+    }
+
+    impl Write for Trickle {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl SocketTimeout for Trickle {
+        fn set_read_timeout(&self, d: Option<Duration>) -> std::io::Result<()> {
+            self.timeouts.borrow_mut().push(d);
+            Ok(())
+        }
+        fn set_write_timeout(&self, _: Option<Duration>) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_trickled_hap_frame_stops_at_the_exchange_deadline() {
+        // HANCORE, #14724 second review: a normal-sized (1,024-byte) sealed
+        // frame, sent a byte at a time, each well inside any per-read timeout.
+        // The deadline expires part-way through the ciphertext.
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        let (ours, mut theirs) = (hap::HapCipher::new(a, b), hap::HapCipher::new(b, a));
+        let body = "p".repeat(1024 - 60);
+        let plain = format!("RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        let sealed = theirs.seal(plain.as_bytes());
+        assert!(sealed.len() > 1000, "one frame of about 1 KiB");
+        let s = Trickle { data: sealed, at: 0, chunk: 1, pause: Duration::from_millis(2), timeouts: Default::default() };
+        let mut c = RtspConnection::new(s);
+        c.set_cipher(ours);
+        let started = Instant::now();
+        let r = c.request("GET", "/info", &[], None, b"", Some(Duration::from_millis(200)));
+        match r {
+            Err(RtspError::Io(e)) => assert_eq!(e.kind(), ErrorKind::TimedOut),
+            other => panic!("expected a timeout, got {other:?}"),
+        }
+        assert!(started.elapsed() < Duration::from_millis(600), "took {:?}", started.elapsed());
+        let read = c.sock.at;
+        assert!(read > 2 && read < c.sock.data.len(), "stopped inside the ciphertext, at byte {read}");
+        assert!(c.poisoned().is_some(), "cut off part-way through a frame: out of step");
+        // Each read inside the frame was bounded by the time left, never more.
+        let t = c.sock.timeouts.borrow();
+        assert!(t.len() > read, "the timeout was re-armed before every read");
+        assert!(t.iter().all(|d| d.is_some_and(|d| d <= Duration::from_millis(200))));
+    }
+
+    #[test]
+    fn a_hap_frame_inside_the_deadline_is_read() {
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        let (ours, mut theirs) = (hap::HapCipher::new(a, b), hap::HapCipher::new(b, a));
+        let sealed = theirs.seal(b"RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Length: 2\r\n\r\nok");
+        let s = Trickle { data: sealed, at: 0, chunk: 7, pause: Duration::ZERO, timeouts: Default::default() };
+        let mut c = RtspConnection::new(s);
+        c.set_cipher(ours);
+        let (st, msg) = c.request("GET", "/info", &[], None, b"", Some(Duration::from_secs(5))).unwrap();
+        assert_eq!((st, msg.body.as_slice()), (200, &b"ok"[..]));
+        assert!(c.poisoned().is_none());
     }
 
     #[test]
